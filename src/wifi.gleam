@@ -4,6 +4,7 @@ import gleam/erlang/atom
 import gleam/int
 //import gleam/io
 import gleam/string
+import weather.{type Forecast}
 import secrets
 
 @external(erlang, "network", "wait_for_sta")
@@ -12,8 +13,11 @@ fn net_start(config: List(Dynamic)) -> Dynamic
 @external(erlang, "gen_tcp", "listen")
 fn tcp_listen(port: Int, opts: List(Dynamic)) -> Dynamic
 
+@external(erlang, "gen_tcp", "connect")
+fn tcp_connect(host: Dynamic, port: Int, opts: List(Dynamic)) -> Dynamic
+
 @external(erlang, "gen_tcp", "accept")
-fn tcp_accept(listen_sock: Dynamic) -> Dynamic
+fn tcp_accept(listen_sock: Dynamic, timeout_ms: Int) -> Dynamic
 
 @external(erlang, "gen_tcp", "recv")
 fn tcp_recv(sock: Dynamic, len: Int) -> Dynamic
@@ -24,14 +28,14 @@ fn tcp_send(sock: Dynamic, data: BitArray) -> Dynamic
 @external(erlang, "gen_tcp", "close")
 fn tcp_close(sock: Dynamic) -> Dynamic
 
-//@external(erlang, "erlang", "binary_to_list")
-//fn charlist(s: String) -> Dynamic
+@external(erlang, "erlang", "binary_to_list")
+fn charlist(s: String) -> Dynamic
 
 @external(erlang, "gleam_stdlib", "identity")
 fn to_dyn(val: a) -> Dynamic
 
-//@external(erlang, "erlang", "universaltime")
-//fn universaltime() -> #(#(Int, Int, Int), #(Int, Int, Int))
+@external(erlang, "erlang", "universaltime")
+fn universaltime() -> #(#(Int, Int, Int), #(Int, Int, Int))
 
 @external(erlang, "erlang", "element")
 fn erl_element(index: Int, tuple: Dynamic) -> Dynamic
@@ -45,9 +49,42 @@ fn dynamic_to_int(val: Dynamic) -> Int
 @external(erlang, "gleam_stdlib", "identity")
 fn parse_req(val: Dynamic) -> String
 
+/// Fetches Open-Meteo over plain HTTP (port 80)
+pub fn fetch_weather() -> Result(weather.Forecast, String) {
+  let opts = [
+    to_dyn(atom.create("binary")),
+    to_dyn(#(atom.create("packet"), atom.create("raw"))),
+    to_dyn(#(atom.create("active"), False)),
+  ]
+  let conn_res = tcp_connect(charlist("https://open-meteo.com"), 80, opts)
+  case is_tuple(conn_res) {
+    True -> {
+      let sock = erl_element(2, conn_res)
+      let req = weather.build_http_request(secrets.latitude, secrets.longitude)
+      let _ = tcp_send(sock, <<req:utf8>>)
+      let raw = recv_all(sock, "")
+      let _ = tcp_close(sock)
+      weather.parse_response(raw)
+    }
+    False -> Error("tcp connect failed")
+  }
+}
+
+fn recv_all(sock: Dynamic, acc: String) -> String {
+  let res = tcp_recv(sock, 0)
+  case is_tuple(res) {
+    True -> {
+      let chunk = parse_req(erl_element(2, res))
+      recv_all(sock, acc <> chunk)
+    }
+    False -> acc
+  }
+}
 
 // --- HTTP Accept & Control Loop ---
-pub fn start_http_server(on_change: fn(Int) -> Nil) {
+pub fn start_http_server(
+  on_change: fn(Int) -> Nil,
+  on_tick: fn(String, Int) -> Nil ) {
   let listen_res =
     tcp_listen(80, [
       to_dyn(atom.create("binary")),
@@ -56,38 +93,55 @@ pub fn start_http_server(on_change: fn(Int) -> Nil) {
       to_dyn(#(atom.create("reuseaddr"), True)),
     ])
   let listen_sock = erl_element(2, listen_res)
-  http_loop(listen_sock, 0, on_change)
+  http_loop(listen_sock, 0, on_change, on_tick)
 }
 
-pub fn http_loop(listen_sock: Dynamic, mask: Int, on_change: fn(Int) -> Nil) {
-  let accept_res = tcp_accept(listen_sock)
-  let client = erl_element(2, accept_res)
+/// Reads the SNTP-synced clock and returns "HH:MM" (offset_hours: 1 for CET, 2 for CEST)
+pub fn local_time_hhmm(offset_hours: Int) -> String {
+  weather.format_hhmm(universaltime(), offset_hours)
+}
 
-  let req_res = tcp_recv(client, 0)
-  let new_mask = case is_tuple(req_res) {
+fn http_loop(
+  listen_sock: Dynamic,
+  mask: Int,
+  on_change: fn(Int) -> Nil,
+  on_tick : fn(String, Int) -> Nil
+) {
+  let accept_res = tcp_accept(listen_sock, 1000)
+  let new_mask = case is_tuple(accept_res) {
     True -> {
-      let req_str = parse_req(erl_element(2, req_res))
-      let updated = handle_toggle(req_str, mask)
-      case updated != mask {
-        True -> on_change(updated)   // Calls back into kc868_oled!
-        False -> Nil
+      let client = erl_element(2, accept_res)
+      let req_res = tcp_recv(client, 0)
+      let updated = case is_tuple(req_res) {
+        True -> {
+          let req_str = parse_req(erl_element(2, req_res))
+          let next = handle_toggle(req_str, mask)
+          case next != mask {
+            True -> on_change(next)   // Calls back into kc868_oled!
+            False -> Nil
+          }
+          next
+        }
+        False -> mask
       }
+      let html = build_html(updated)
+      let response =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: "    
+        <> int.to_string(string.byte_size(html))
+        <> "\r\n\r\n"
+        <> html
+
+      let _ = tcp_send(client, <<response:utf8>>)
+      let _ = tcp_close(client)
       updated
     }
-    False -> mask
+    False -> {
+      // Timeout every 1s -> emit CET (+1) local HH:MM time
+      on_tick(weather.format_hhmm(universaltime(), 1), mask)
+      mask
+    }
   }
-
-  let html = build_html(new_mask)
-  let response =
-    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: "
-    <> int.to_string(string.byte_size(html))
-    <> "\r\n\r\n"
-    <> html
-
-  let _ = tcp_send(client, <<response:utf8>>)
-  let _ = tcp_close(client)
-
-  http_loop(listen_sock, new_mask, on_change)
+  http_loop (listen_sock, new_mask, on_change, on_tick)
 }
 
 pub fn handle_toggle(req: String, mask: Int) -> Int {

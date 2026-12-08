@@ -12,9 +12,12 @@ pub type Forecast {
   )
 }
 
-/// Plain HTTP GET request for Glons/Bassenge, Belgium (50.75, 5.55)
-pub fn build_http_request() -> String {
-  "GET /v1/forecast?latitude=50.75&longitude=5.55"
+/// Simple HTTP GET request for 
+pub fn build_http_request(lat: Float, lon: Float) -> String {
+  "GET /v1/forecast?latitude="
+  <> float.to_string(lat)
+  <> "&longitude="
+  <> float.to_string(lon)
   <> "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration"
   <> "&timezone=Europe%2FBrussels&forecast_days=1 HTTP/1.0\r\n"
   <> "Host: api.open-meteo.com\r\n"
