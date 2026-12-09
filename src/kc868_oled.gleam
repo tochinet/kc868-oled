@@ -1,5 +1,5 @@
 import gleam/dynamic.{type Dynamic}
-import gleam/float
+//import gleam/float
 import gleam/erlang/atom
 import gleam/erlang/port.{type Port}
 import gleam/int
@@ -122,12 +122,12 @@ fn draw_dashboard(
       let icon_kind = weather_icons.code_to_icon(fc.weather_code)
       let icon_item = weather_icons.atomgl_icon(0, 24, icon_kind)
       let temp_txt =
-        int.to_string(float.round(fc.temp_min))
+        int.to_string(fc.temp_min_tenths)
         <> "/"
-        <> int.to_string(float.round(fc.temp_max))
+        <> int.to_string(fc.temp_max_tenths)
         <> "C R:"
         <> int.to_string(mask)
-      let sun_txt = "Sun: " <> float.to_string(fc.sunshine_hours) <> "h"
+      let sun_txt = "Sun: " <> int.to_string(fc.sunshine_tenths) <> "h"
 
       let line1 = #(
         atom.create("text"),

@@ -1,0 +1,154 @@
+import gleam/float
+import gleam/int
+import gleam/result
+import gleam/string
+
+pub type Forecast {
+  Forecast(
+    weather_code: Int,
+    temp_min: Int,
+    temp_max: Int,
+    sunshine_hours: Int,
+  )
+}
+
+/// Simple HTTP GET request for 
+pub fn build_http_request(lat: String, lon: String) -> String {
+  "GET /v1/forecast?latitude=" <> lat
+  <> "&longitude=" <> lon
+  <> "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration"
+  <> "&timezone=Europe%2FBrussels&forecast_days=1 HTTP/1.0\r\n"
+  <> "Host: api.open-meteo.com\r\n"
+  <> "Connection: close\r\n\r\n"
+}
+
+/// Parses Open-Meteo HTTP response body without external JSON dependencies
+pub fn parse_response(raw_http: String) -> Result(Forecast, String) {
+  let body = case string.split_once(raw_http, "\r\n\r\n") {
+    Ok(#(_, b)) -> b
+    Error(_) -> raw_http
+  }
+
+  use daily_sec <- result.try(case string.split_once(body, "\"daily\":{") {
+    Ok(#(_, rest)) -> Ok(rest)
+    Error(_) -> Error("missing daily block")
+  })
+
+  use code <- result.try(extract_first_int(daily_sec, "\"weather_code\":["))
+  use t_max <- result.try(extract_first_tenths(daily_sec, "\"temperature_2m_max\":["))
+  use t_min <- result.try(extract_first_tenths(daily_sec, "\"temperature_2m_min\":["))
+  use t_sun <- result.try(extract_first_tenths(daily_sec, "\"sunshine_duration\":["))
+
+  // t_sun is in tenths of seconds -> divide by 3600 to get tenths of hours
+  Ok(Forecast(
+    weather_code: code,
+    temp_min: t_min,
+    temp_max: t_max,
+    sunshine_hours: { t_sun + 1800 } / 3600,
+  ))
+}
+
+/// Parses "-6.2" -> -62, "8.4" -> 84, "12" -> 120 using pure integer math (AtomVM-safe)
+/// Pure BEAM bit-syntax decimal parser (zero gleam/string Unicode BIFs, zero floats)
+pub fn parse_tenths(tok: String) -> Result(Int, String) {
+  let bits = strip_spaces(<<tok:utf8>>)
+  let #(sign, unsigned_bits) = case bits {
+    <<"-":utf8, rest:bits>> -> #(-1, rest)
+    _ -> #(1, bits)
+  }
+  let unsigned = bits_to_str(unsigned_bits)
+  case string.split_once(unsigned, ".") {
+    Ok(#(whole_s, frac_s)) -> {
+      use whole <- result.try(
+        int.parse(whole_s) |> result.replace_error("bad int: " <> tok),
+      )
+      let tenth = case <<frac_s:utf8>> {
+        <<d:8, _:bits>> if d >= 48 && d <= 57 -> d - 48
+        _ -> 0
+      }
+      Ok(sign * { whole * 10 + tenth })
+    }
+    Error(_) -> {
+      use whole <- result.try(
+        int.parse(unsigned) |> result.replace_error("bad int: " <> tok),
+      )
+      Ok(sign * whole * 10)
+    }
+  }
+}
+
+fn strip_spaces(b: BitArray) -> BitArray {
+  case b {
+    <<" ":utf8, rest:bits>> -> strip_spaces(rest)
+    <<"\n":utf8, rest:bits>> -> strip_spaces(rest)
+    <<"\r":utf8, rest:bits>> -> strip_spaces(rest)
+    _ -> b
+  }
+}
+
+@external(erlang, "gleam_stdlib", "identity")
+fn bits_to_str(b: BitArray) -> String
+
+
+/// Formats tenths as "8.4" or "-1.5"
+pub fn format_tenths(tenths: Int) -> String {
+  let #(prefix, abs_t) = case tenths < 0 {
+    True -> #("-", 0 - tenths)
+    False -> #("", tenths)
+  }
+  prefix <> int.to_string(abs_t / 10) <> "." <> int.to_string(abs_t % 10)
+}
+
+fn extract_first_token(src: String, key: String) -> Result(String, String) {
+  use #(_, after) <- result.try(
+    string.split_once(src, key)
+    |> result.replace_error("missing key: " <> key),
+  )
+  let token =
+    after
+    |> string.split("]")
+    |> first_or_empty
+    |> string.split(",")
+    |> first_or_empty
+    |> string.trim
+  case token {
+    "" -> Error("empty value for: " <> key)
+    t -> Ok(t)
+  }
+}
+
+fn extract_first_int(src: String, key: String) -> Result(Int, String) {
+  use tok <- result.try(extract_first_token(src, key))
+  int.parse(tok) |> result.replace_error("invalid int: " <> tok)
+}
+
+fn extract_first_tenths(src: String, key: String) -> Result(Int, String) {
+  use tok <- result.try(extract_first_token(src, key))
+  parse_tenths(tok)
+}
+
+
+fn first_or_empty(items: List(String)) -> String {
+  case items {
+    [head, ..] -> head
+    [] -> ""
+  }
+}
+
+/// Formats UTC {{Y,M,D},{H,Min,S}} from erlang:universaltime() into local "HH:MM"
+/// offset_hours: +1 for CET (winter), +2 for CEST (summer)
+pub fn format_hhmm(
+  datetime: #(#(Int, Int, Int), #(Int, Int, Int)),
+  offset_hours: Int,
+) -> String {
+  let #(_, #(utc_h, min, _)) = datetime
+  let local_h = { utc_h + offset_hours + 24 } % 24
+  pad2(local_h) <> ":" <> pad2(min)
+}
+
+fn pad2(n: Int) -> String {
+  case n < 10 {
+    True -> "0" <> int.to_string(n)
+    False -> int.to_string(n)
+  }
+}

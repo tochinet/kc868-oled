@@ -2,10 +2,11 @@ import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 //import gleam/erlang/port.{type Port}
 import gleam/int
-//import gleam/io
+import gleam/io
 import gleam/string
-import weather.{type Forecast}
+import weather
 import secrets
+import gleam/erlang/process
 
 @external(erlang, "network", "wait_for_sta")
 fn net_start(config: List(Dynamic)) -> Dynamic
@@ -17,10 +18,10 @@ fn tcp_listen(port: Int, opts: List(Dynamic)) -> Dynamic
 fn tcp_connect(host: Dynamic, port: Int, opts: List(Dynamic)) -> Dynamic
 
 @external(erlang, "gen_tcp", "accept")
-fn tcp_accept(listen_sock: Dynamic, timeout_ms: Int) -> Dynamic
+fn tcp_accept(listen_sock: Dynamic) -> Dynamic
 
 @external(erlang, "gen_tcp", "recv")
-fn tcp_recv(sock: Dynamic, len: Int) -> Dynamic
+fn tcp_recv_timeout(sock: Dynamic, len: Int, timeout_ms: Int) -> Dynamic
 
 @external(erlang, "gen_tcp", "send")
 fn tcp_send(sock: Dynamic, data: BitArray) -> Dynamic
@@ -49,36 +50,113 @@ fn dynamic_to_int(val: Dynamic) -> Int
 @external(erlang, "gleam_stdlib", "identity")
 fn parse_req(val: Dynamic) -> String
 
+@external(erlang, "erlang", "is_atom")
+fn is_atom(val: Dynamic) -> Bool
+
+@external(erlang, "erlang", "atom_to_binary")
+fn atom_to_string(val: Dynamic) -> String
+
+@external(erlang, "io", "format")
+fn erl_format(fmt: Dynamic, args: List(Dynamic)) -> Dynamic
+
+fn log_dyn(label: String, val: Dynamic) {
+  io.println(label)
+  let _ = erl_format(charlist("~p~n"), [val])
+  Nil
+}
+
+/// Safely converts Erlang {ok, Val} | {error, Reason} into Gleam Result(Dynamic, String)
+pub fn unwrap_ok(val: Dynamic) -> Result(Dynamic, String) {
+  case is_tuple(val) {
+    False -> Error("non_tuple")
+    True -> {
+      let tag = erl_element(1, val)
+      case tag == to_dyn(atom.create("ok")) {
+        True -> Ok(erl_element(2, val))
+        False -> {
+          let reason = erl_element(2, val)
+          case is_atom(reason) {
+            True -> Error(atom_to_string(reason))
+            False -> Error("unknown_error")
+          }
+        }
+      }
+    }
+  }
+}
+
 /// Fetches Open-Meteo over plain HTTP (port 80)
 pub fn fetch_weather() -> Result(weather.Forecast, String) {
   let opts = [
     to_dyn(atom.create("binary")),
-    to_dyn(#(atom.create("packet"), atom.create("raw"))),
     to_dyn(#(atom.create("active"), False)),
   ]
-  let conn_res = tcp_connect(charlist("https://open-meteo.com"), 80, opts)
-  case is_tuple(conn_res) {
-    True -> {
-      let sock = erl_element(2, conn_res)
+  case unwrap_ok(tcp_connect(charlist(weather.api_host), 80, opts)) {
+    Ok(sock) -> {
+      io.println("1. TCP connected, sending GET...")
       let req = weather.build_http_request(secrets.latitude, secrets.longitude)
       let _ = tcp_send(sock, <<req:utf8>>)
+//      log_dyn("send_res: ",send_res)
+      io.println("2. Receiving HTTP body...")
       let raw = recv_all(sock, "")
+      io.println("3. Received bytes: " <> int.to_string(string.byte_size(raw)))
       let _ = tcp_close(sock)
-      weather.parse_response(raw)
+      io.println("4. Parsing response...")
+      let parsed = weather.parse_response(raw)
+      io.println("5. Parse finished!")
+      case parsed {
+        Ok(fc) -> Ok(fc)
+        Error(err) -> {
+          io.println("Weather parse error: " <> err)
+          Error(err)
+        }
+      }
     }
-    False -> Error("tcp connect failed")
+    Error(reason) -> {
+      io.println("Weather TCP connect error: " <> reason)
+      Error(reason)
+    }
   }
 }
 
-fn recv_all(sock: Dynamic, acc: String) -> String {
-  let res = tcp_recv(sock, 0)
-  case is_tuple(res) {
-    True -> {
-      let chunk = parse_req(erl_element(2, res))
-      recv_all(sock, acc <> chunk)
+@external(erlang, "erlang", "iolist_to_binary")
+fn to_string_bytes(val: Dynamic) -> String
+
+
+fn recv_active(sock: Dynamic, acc: String) -> String {
+  let sel =
+    process.new_selector()
+    |> process.select_record(atom.create("tcp"), 2, fn(msg) {
+      Ok(to_string_bytes(erl_element(3, msg)))
+    })
+    |> process.select_record(atom.create("tcp_closed"), 1, fn(_) {
+      Error("closed")
+    })
+    |> process.select_record(atom.create("tcp_error"), 2, fn(_) {
+      Error("tcp_error")
+    })
+
+  case process.selector_receive(sel, 5000) {
+    Ok(Ok(chunk)) -> recv_active(sock, acc <> chunk)
+    Ok(Error(reason)) -> {
+      io.println("recv done: " <> reason)
+      acc
     }
-    False -> acc
+    Error(_) -> {
+      io.println("recv done: timeout")
+      acc
+    }
   }
+}
+
+fn recv_all(sock: Dynamic, acc: String) -> String { 
+  case unwrap_ok(tcp_recv_timeout(sock, 0, 5000)) {
+    Ok(data) -> recv_all(sock, acc <> to_string_bytes(data))
+    Error(reason) -> {
+      io.println("recv done: " <> reason)
+      acc
+    }
+ }
 }
 
 // --- HTTP Accept & Control Loop ---
@@ -103,28 +181,26 @@ pub fn local_time_hhmm(offset_hours: Int) -> String {
 
 fn http_loop(
   listen_sock: Dynamic,
-  mask: Int,
+  relays: Int,
   on_change: fn(Int) -> Nil,
   on_tick : fn(String, Int) -> Nil
 ) {
-  let accept_res = tcp_accept(listen_sock, 1000)
-  let new_mask = case is_tuple(accept_res) {
-    True -> {
-      let client = erl_element(2, accept_res)
-      let req_res = tcp_recv(client, 0)
-      let updated = case is_tuple(req_res) {
-        True -> {
-          let req_str = parse_req(erl_element(2, req_res))
-          let next = handle_toggle(req_str, mask)
-          case next != mask {
-            True -> on_change(next)   // Calls back into kc868_oled!
+  let next_relays = case unwrap_ok(tcp_accept(listen_sock)) {
+    Ok(client) -> {
+      let active_relays = case unwrap_ok(tcp_recv_timeout(client, 0, 5000)) {
+        Ok(data) -> {
+          let req_str = parse_req(data)
+          let toggled_relays = handle_toggle(req_str, relays)
+          case toggled_relays != relays {
+            True -> on_change(toggled_relays) // Calls back into kc868_oled!
             False -> Nil
           }
-          next
+          toggled_relays
         }
-        False -> mask
+        Error(_) -> relays
       }
-      let html = build_html(updated)
+
+      let html = build_html(active_relays)
       let response =
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: "    
         <> int.to_string(string.byte_size(html))
@@ -133,15 +209,15 @@ fn http_loop(
 
       let _ = tcp_send(client, <<response:utf8>>)
       let _ = tcp_close(client)
-      updated
+      active_relays
     }
-    False -> {
+    Error(_) -> {
       // Timeout every 1s -> emit CET (+1) local HH:MM time
-      on_tick(weather.format_hhmm(universaltime(), 1), mask)
-      mask
+      on_tick(weather.format_hhmm(universaltime(), 1), relays)
+      relays
     }
   }
-  http_loop (listen_sock, new_mask, on_change, on_tick)
+  http_loop (listen_sock, next_relays, on_change, on_tick)
 }
 
 pub fn handle_toggle(req: String, mask: Int) -> Int {

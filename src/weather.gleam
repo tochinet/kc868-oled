@@ -1,100 +1,145 @@
-import gleam/float
 import gleam/int
 import gleam/result
-import gleam/string
 
 pub type Forecast {
   Forecast(
     weather_code: Int,
-    temp_min: Float,
-    temp_max: Float,
-    sunshine_hours: Float,
+    temp_min_tenths: Int,
+    temp_max_tenths: Int,
+    sunshine_tenths: Int,
   )
 }
 
-/// Simple HTTP GET request for 
-pub fn build_http_request(lat: Float, lon: Float) -> String {
+pub const api_host = "api.open-meteo.com"
+
+pub fn build_http_request(lat_str: String, lon_str: String) -> String {
   "GET /v1/forecast?latitude="
-  <> float.to_string(lat)
+  <> lat_str
   <> "&longitude="
-  <> float.to_string(lon)
+  <> lon_str
   <> "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration"
   <> "&timezone=Europe%2FBrussels&forecast_days=1 HTTP/1.0\r\n"
-  <> "Host: api.open-meteo.com\r\n"
+  <> "Host: " <> api_host <> "\r\n"
   <> "Connection: close\r\n\r\n"
 }
 
-/// Parses Open-Meteo HTTP response body without external JSON dependencies
+/// Pure BEAM bit-syntax JSON extractor (zero gleam/string OTP BIFs -> 100% AtomVM safe)
+
 pub fn parse_response(raw_http: String) -> Result(Forecast, String) {
-  let body = case string.split_once(raw_http, "\r\n\r\n") {
-    Ok(#(_, b)) -> b
-    Error(_) -> raw_http
-  }
+  let bits = <<raw_http:utf8>>
 
-  use daily_sec <- result.try(case string.split_once(body, "\"daily\":{") {
-    Ok(#(_, rest)) -> Ok(rest)
-    Error(_) -> Error("missing daily block")
-  })
+  // 1. Check HTTP 200 OK status line before scanning JSON
+  use _ <- result.try(check_http_200(bits))
 
-  use code <- result.try(extract_first_int(daily_sec, "\"weather_code\":["))
-  use t_max <- result.try(extract_first_float(daily_sec, "\"temperature_2m_max\":["))
-  use t_min <- result.try(extract_first_float(daily_sec, "\"temperature_2m_min\":["))
-  use sun_sec <- result.try(extract_first_float(daily_sec, "\"sunshine_duration\":["))
+  // 2. Jump directly past "\"daily\":{"
+  use daily_bits <- result.try(
+    find_after(bits, <<"\"daily\":{":utf8>>)
+    |> result.replace_error("missing daily block"),
+  )
 
-  let hours_raw = sun_sec /. 3600.0
-  let hours_1dp = int.to_float(float.round(hours_raw *. 10.0)) /. 10.0
+  // 3. Extract the 4 daily fields
+  use code <- result.try(extract_int(daily_bits, <<"\"weather_code\":[":utf8>>))
+  use max_t <- result.try(extract_tenths( daily_bits,
+    <<"\"temperature_2m_max\":[":utf8>>, ))
+  use min_t <- result.try(extract_tenths( daily_bits,
+    <<"\"temperature_2m_min\":[":utf8>>, ))
+  use sun_t <- result.try(extract_tenths( daily_bits,
+    <<"\"sunshine_duration\":[":utf8>>, ))
+
+  let sun_hours_tenths = { sun_t + 1800 } / 3600
 
   Ok(Forecast(
     weather_code: code,
-    temp_min: t_min,
-    temp_max: t_max,
-    sunshine_hours: hours_1dp,
+    temp_min_tenths: min_t,
+    temp_max_tenths: max_t,
+    sunshine_tenths: sun_hours_tenths,
   ))
 }
 
-fn extract_first_token(src: String, key: String) -> Result(String, String) {
-  use #(_, after) <- result.try(
-    string.split_once(src, key)
-    |> result.replace_error("missing key: " <> key),
-  )
-  let token =
-    after
-    |> string.split("]")
-    |> first_or_empty
-    |> string.split(",")
-    |> first_or_empty
-    |> string.trim
-  case token {
-    "" -> Error("empty value for: " <> key)
-    t -> Ok(t)
+fn check_http_200(bits: BitArray) -> Result(Nil, String) {
+  case bits {
+    <<"HTTP/1.0 200":utf8, _:bits>> -> Ok(Nil)
+    <<"HTTP/1.1 200":utf8, _:bits>> -> Ok(Nil)
+    // Allow raw JSON strings in unit tests without an HTTP status line
+    <<"{":utf8, _:bits>> -> Ok(Nil)
+    _ -> Error("HTTP status not 200")
   }
 }
 
-fn extract_first_int(src: String, key: String) -> Result(Int, String) {
-  use tok <- result.try(extract_first_token(src, key))
-  int.parse(tok) |> result.replace_error("invalid int: " <> tok)
-}
 
-fn extract_first_float(src: String, key: String) -> Result(Float, String) {
-  use tok <- result.try(extract_first_token(src, key))
-  case float.parse(tok) {
-    Ok(f) -> Ok(f)
-    Error(_) ->
-      int.parse(tok)
-      |> result.map(int.to_float)
-      |> result.replace_error("invalid float: " <> tok)
+fn find_after(haystack: BitArray, needle: BitArray) -> Result(BitArray, String) {
+  let n_bytes = byte_len(needle)
+  case haystack {
+    <<prefix:bytes-size(n_bytes), rest:bits>> if prefix == needle -> Ok(rest)
+    <<_:8, rest:bits>> -> find_after(rest, needle)
+    _ -> Error("key not found")
   }
 }
 
-fn first_or_empty(items: List(String)) -> String {
-  case items {
-    [head, ..] -> head
-    [] -> ""
+@external(erlang, "erlang", "byte_size")
+fn byte_len(b: BitArray) -> Int
+
+fn extract_int(src: BitArray, key: BitArray) -> Result(Int, String) {
+  use after <- result.try(find_after(src, key))
+  parse_signed_int(after, 1, 0, False)
+}
+
+fn extract_tenths(src: BitArray, key: BitArray) -> Result(Int, String) {
+  use after <- result.try(find_after(src, key))
+  parse_signed_tenths(after)
+}
+
+fn parse_signed_tenths(bits: BitArray) -> Result(Int, String) {
+  case bits {
+    <<" ":utf8, rest:bits>> -> parse_signed_tenths(rest)
+    <<"-":utf8, rest:bits>> -> parse_unsigned_tenths(rest, -1, 0, False)
+    _ -> parse_unsigned_tenths(bits, 1, 0, False)
   }
 }
 
-/// Formats UTC {{Y,M,D},{H,Min,S}} from erlang:universaltime() into local "HH:MM"
-/// offset_hours: +1 for CET (winter), +2 for CEST (summer)
+fn parse_unsigned_tenths(
+  bits: BitArray,
+  sign: Int,
+  whole: Int,
+  has_digit: Bool,
+) -> Result(Int, String) {
+  case bits {
+    <<d:8, rest:bits>> if d >= 48 && d <= 57 ->
+      parse_unsigned_tenths(rest, sign, whole * 10 + { d - 48 }, True)
+    <<".":utf8, d:8, _:bits>> if has_digit && d >= 48 && d <= 57 ->
+      Ok(sign * { whole * 10 + { d - 48 } })
+    <<".":utf8, _:bits>> if has_digit -> Ok(sign * whole * 10)
+    _ if has_digit -> Ok(sign * whole * 10)
+    _ -> Error("bad number")
+  }
+}
+
+fn parse_signed_int(
+  bits: BitArray,
+  sign: Int,
+  acc: Int,
+  has_digit: Bool,
+) -> Result(Int, String) {
+  case bits {
+    <<" ":utf8, rest:bits>> if !has_digit ->
+      parse_signed_int(rest, sign, acc, False)
+    <<"-":utf8, rest:bits>> if !has_digit ->
+      parse_signed_int(rest, -1, acc, False)
+    <<d:8, rest:bits>> if d >= 48 && d <= 57 ->
+      parse_signed_int(rest, sign, acc * 10 + { d - 48 }, True)
+    _ if has_digit -> Ok(sign * acc)
+    _ -> Error("bad int")
+  }
+}
+
+pub fn format_tenths(tenths: Int) -> String {
+  let #(prefix, abs_t) = case tenths < 0 {
+    True -> #("-", 0 - tenths)
+    False -> #("", tenths)
+  }
+  prefix <> int.to_string(abs_t / 10) <> "." <> int.to_string(abs_t % 10)
+}
+
 pub fn format_hhmm(
   datetime: #(#(Int, Int, Int), #(Int, Int, Int)),
   offset_hours: Int,
@@ -110,3 +155,4 @@ fn pad2(n: Int) -> String {
     False -> int.to_string(n)
   }
 }
+
