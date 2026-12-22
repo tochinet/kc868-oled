@@ -15,7 +15,7 @@ import gleam/result
 import secrets
 import wifi
 
-pub const api_host = "api." <> "open-meteo.com"
+pub const api_host = "api.open-meteo.com"
 
 pub type Forecast {
   Forecast(
@@ -29,21 +29,18 @@ pub type Forecast {
 
 /// Fetches today's forecast and current local time for the coordinates in `secrets.gleam`.
 pub fn fetch() -> Result(Forecast, String) {
-  let req = build_http_request(secrets.latitude, secrets.longitude)
-  use raw <- result.try(wifi.http_get(api_host, req))
-  parse_response(raw)
+  let request = build_http_request(secrets.latitude, secrets.longitude)
+  use response <- result.try(wifi.http_get(api_host, request))
+  parse_response(response)
 }
 
 /// Builds a compact HTTP/1.0 GET request for Open-Meteo's `/v1/forecast` endpoint.
 pub fn build_http_request(lat_str: String, lon_str: String) -> String {
-  "GET /v1/forecast?latitude="
-  <> lat_str
-  <> "&longitude="
-  <> lon_str
+  "GET /v1/forecast?latitude=" <> lat_str
+  <> "&longitude=" <> lon_str
   <> "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunshine_duration"
   <> "&current=temperature_2m&timezone=Europe%2FBrussels&forecast_days=1 HTTP/1.0\r\n"
-  <> "Host: "
-  <> api_host
+  <> "Host: " <> api_host
   <> "\r\n"
   <> "Connection: close\r\n\r\n"
 }
@@ -126,7 +123,6 @@ pub fn tick_minute(hhmm: String) -> String {
 }
 
 // --- Private Bit-Syntax Helpers ---
-
 fn check_http_200(bits: BitArray) -> Result(Nil, String) {
   case bits {
     <<"HTTP/1.0 200":utf8, _:bits>> -> Ok(Nil)
